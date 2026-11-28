@@ -12,15 +12,9 @@ var metadata = PluginMetadata{
 	Author:      "allinssl",
 	Config: []ConfigParam{
 		{
-			Name:        "username",
+			Name:        "agent_token",
 			Type:        "string",
-			Description: "Hydun CDN 用户名",
-			Required:    true,
-		},
-		{
-			Name:        "password",
-			Type:        "string",
-			Description: "Hydun CDN 密码",
+			Description: "Hydun CDN 代理商 API Token（agt_ 开头）",
 			Required:    true,
 		},
 		{

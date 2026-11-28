@@ -4,14 +4,12 @@ AllinSSL 1.1.3 可执行插件，用于将 SSL/TLS 证书自动部署到 [Hydun 
 
 ## 工作原理
 
-插件通过 AllinSSL 的 stdin/stdout JSON 协议接收证书部署请求，调用 Hydun CDN API 完成登录和证书更新。
+插件通过 AllinSSL 的 stdin/stdout JSON 协议接收证书部署请求，使用代理商 API Token（Agent Token）直接调用 Hydun CDN API 完成证书更新。
 
 ```
 AllinSSL → stdin (JSON) → 插件进程
                                 ↓
-              POST /api/v1/auth/login → JWT token
-                                ↓
-          PUT /api/v1/domains/:id/certificate → Hydun CDN API
+     PUT /api/v1/domains/:id/certificate (Bearer agt_xxx) → Hydun CDN API
                                 ↓
                     stdout (JSON) → AllinSSL
 ```
@@ -26,11 +24,10 @@ AllinSSL → stdin (JSON) → 插件进程
 
 ### 授权配置 (config)
 
-| 字段         | 类型    | 必填 | 说明                                              |
-| ------------ | ------- | ---- | ------------------------------------------------- |
-| `username`   | string  | 是   | Hydun CDN 用户名                                  |
-| `password`   | string  | 是   | Hydun CDN 密码                                    |
-| `verify_tls` | boolean | 否   | 是否校验远端 TLS 证书，默认 `true`                |
+| 字段          | 类型    | 必填 | 说明                                              |
+| ------------- | ------- | ---- | ------------------------------------------------- |
+| `agent_token` | string  | 是   | Hydun CDN 代理商 API Token（`agt_` 开头）         |
+| `verify_tls`  | boolean | 否   | 是否校验远端 TLS 证书，默认 `true`                |
 
 ### Action 参数 (params)
 
@@ -73,13 +70,10 @@ debug 版本的日志示例：
 ```
 [debug] 插件启动，版本=1.0.0-debug
 [debug] 收到 action=apply
-[debug] applyAction 被调用，共 5 个参数
+[debug] applyAction 被调用，共 4 个参数
 [debug] 目标 domain_id=uuid
 [debug] 收到证书长度=3568 私钥长度=1678
 [debug] verify_tls=true http_timeout=15s
-[debug] 正在登录 Hydun CDN 获取 token
-[debug] 登录接口返回状态=200 OK
-[debug] 登录成功
 [debug] 构造 PUT /api/v1/domains/uuid/certificate 请求
 [debug] 证书接口返回状态=200 OK
 [debug] 部署成功: status=success message=证书已部署到 Hydun CDN 域名
@@ -129,10 +123,10 @@ CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w -X mai
 # 校验 metadata
 python scripts/validate_plugin.py ./dist/hydun-cdn
 
-# 校验 apply action（期望失败，因为凭据无效）
+# 校验 apply action（期望失败，因为 Token 无效）
 python scripts/validate_plugin.py ./dist/hydun-cdn \
   --action apply \
-  --params '{"username":"test","password":"test","domain_id":"uuid","cert":"PEM","key":"PEM"}' \
+  --params '{"agent_token":"agt_test","domain_id":"uuid","cert":"PEM","key":"PEM"}' \
   --expect-error
 ```
 
@@ -143,7 +137,7 @@ python scripts/validate_plugin.py ./dist/hydun-cdn \
 echo '{"action":"get_metadata"}' | ./dist/hydun-cdn
 
 # 测试 apply（debug 版本可看到完整日志）
-echo '{"action":"apply","params":{"username":"YOUR_USERNAME","password":"YOUR_PASSWORD","domain_id":"DOMAIN_UUID","cert":"CERT_PEM","key":"KEY_PEM"}}' | ./dist/hydun-cdn-debug
+echo '{"action":"apply","params":{"agent_token":"YOUR_AGENT_TOKEN","domain_id":"DOMAIN_UUID","cert":"CERT_PEM","key":"KEY_PEM"}}' | ./dist/hydun-cdn-debug
 ```
 
 ## GitHub Actions 发布
@@ -186,15 +180,14 @@ echo '{"action":"apply","params":{"username":"YOUR_USERNAME","password":"YOUR_PA
    ```
 4. 在 AllinSSL 管理界面触发插件扫描，确认 `hydun-cdn` 出现在插件列表
 5. 新建 `plugin` 类型的主机授权，选择 `hydun-cdn`，填写：
-   - `username`：Hydun CDN 用户名
-   - `password`：Hydun CDN 密码
+   - `agent_token`：Hydun CDN 代理商 API Token（`agt_` 开头）
 6. 在证书部署工作流中选择该授权和 `apply` action，填写 `domain_id`
 
 ## 安全说明
 
 - 默认校验远端 TLS 证书，仅在授权配置中显式关闭 `verify_tls` 时才跳过
 - 所有 HTTP 请求设置 15 秒超时
-- 不会在响应中回显证书、私钥、用户名、密码等敏感信息
+- 不会在响应中回显证书、私钥、Agent Token 等敏感信息
 - stdout 只输出最终 JSON 响应，不混入日志
 - 不执行外部 shell 命令，不依赖工作目录
 

@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 )
 
@@ -21,14 +23,14 @@ func applyAction(params map[string]any) (Response, error) {
 	}
 	debugf("applyAction 被调用，共 %d 个参数", len(params))
 
-	// 读取授权配置。
-	username, err := requireString(params, "username")
+	// 读取授权配置中的代理商 API Token。
+	agentToken, err := requireStringAny(params, []string{"agent_token", "agentToken"})
 	if err != nil {
-		return Response{}, fmt.Errorf("用户名: %w", err)
+		return Response{}, fmt.Errorf("代理商 Token: %w", err)
 	}
-	password, err := requireString(params, "password")
-	if err != nil {
-		return Response{}, fmt.Errorf("密码: %w", err)
+	agentToken = strings.TrimSpace(strings.TrimPrefix(agentToken, "Bearer "))
+	if agentToken == "" {
+		return Response{}, fmt.Errorf("代理商 Token: agent_token 必填且必须为非空字符串")
 	}
 
 	// 读取 action 参数，兼容 domain_id 和 domainId。
@@ -55,15 +57,7 @@ func applyAction(params map[string]any) (Response, error) {
 	}
 	debugf("verify_tls=%v http_timeout=15s", verifyTLS)
 
-	client := newHydunClient(defaultEndpoint, verifyTLS, 15*time.Second)
-
-	debugf("正在登录 Hydun CDN 获取 token")
-	token, err := client.login(context.Background(), username, password)
-	if err != nil {
-		return Response{}, err
-	}
-	debugf("登录成功")
-	client.token = token
+	client := newHydunClient(defaultEndpoint, agentToken, verifyTLS, defaultHTTPTimeout)
 
 	if err := client.updateDomainCertificate(context.Background(), domainID, certPEM, keyPEM); err != nil {
 		return Response{}, err
@@ -98,86 +92,16 @@ type hydunClient struct {
 }
 
 // newHydunClient 创建 Hydun API 客户端。
-func newHydunClient(baseURL string, verifyTLS bool, timeout time.Duration) *hydunClient {
+func newHydunClient(baseURL, token string, verifyTLS bool, timeout time.Duration) *hydunClient {
 	return &hydunClient{
 		baseURL: baseURL,
+		token:   token,
 		http:    &http.Client{Timeout: timeout, Transport: newTransport(verifyTLS)},
 	}
 }
 
-// login 调用 Hydun CDN 登录接口获取 JWT token。
-// 对应接口：POST /api/v1/auth/login，body 使用 username + password。
-func (c *hydunClient) login(ctx context.Context, username, password string) (string, error) {
-	payload := map[string]string{
-		"username": username,
-		"password": password,
-	}
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return "", fmt.Errorf("序列化登录请求: %w", err)
-	}
-
-	url := c.baseURL + "/api/v1/auth/login"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-	if err != nil {
-		return "", fmt.Errorf("构造登录请求: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("调用登录接口: %w", err)
-	}
-	defer resp.Body.Close()
-	debugf("登录接口返回状态=%s", resp.Status)
-
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return "", fmt.Errorf("读取登录响应: %w", err)
-	}
-
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return "", parseAPIError("登录失败", resp.StatusCode, respBody)
-	}
-
-	// Hydun CDN 统一响应格式: { code, message, data }，登录成功时 data 可能为对象或字符串。
-	var loginResp struct {
-		Code    int            `json:"code"`
-		Message string         `json:"message"`
-		Data    map[string]any `json:"data"`
-	}
-	if err := json.Unmarshal(respBody, &loginResp); err != nil {
-		return "", fmt.Errorf("解析登录响应: %w", err)
-	}
-	if loginResp.Code != 0 {
-		return "", fmt.Errorf("登录失败: %s", loginResp.Message)
-	}
-
-	// 尝试从 data 对象中提取常见 token 字段。
-	possibleKeys := []string{"token", "access_token", "jwt", "data"}
-	for _, key := range possibleKeys {
-		if v, ok := loginResp.Data[key].(string); ok && v != "" {
-			debugf("从 data.%s 获取到 token", key)
-			return v, nil
-		}
-	}
-	debugf("登录响应 data 对象=%v", loginResp.Data)
-
-	// data 可能是字符串类型 token 的直接包装。
-	var rawData struct {
-		Data string `json:"data"`
-	}
-	if err := json.Unmarshal(respBody, &rawData); err == nil && rawData.Data != "" {
-		debugf("从字符串 data 获取到 token")
-		return rawData.Data, nil
-	}
-
-	return "", fmt.Errorf("登录响应中未包含 token")
-}
-
 // updateDomainCertificate 调用 Hydun API 更新指定域名的 HTTPS 证书。
-// 对应接口：PUT /api/v1/domains/:id/certificate，body 使用 cert_pem + key_pem。
+// 对应接口：PUT /api/v1/domains/:id/certificate，body 使用 cert_pem + key_pem，使用 Agent Token 认证。
 func (c *hydunClient) updateDomainCertificate(ctx context.Context, domainID, certPEM, keyPEM string) error {
 	debugf("构造 PUT /api/v1/domains/%s/certificate 请求", domainID)
 	payload := map[string]string{
@@ -189,8 +113,8 @@ func (c *hydunClient) updateDomainCertificate(ctx context.Context, domainID, cer
 		return fmt.Errorf("序列化证书请求: %w", err)
 	}
 
-	url := fmt.Sprintf("%s/api/v1/domains/%s/certificate", c.baseURL, domainID)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, url, bytes.NewReader(body))
+	reqURL := fmt.Sprintf("%s/api/v1/domains/%s/certificate", c.baseURL, url.PathEscape(domainID))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, reqURL, bytes.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("构造证书请求: %w", err)
 	}
@@ -210,11 +134,22 @@ func (c *hydunClient) updateDomainCertificate(ctx context.Context, domainID, cer
 		return fmt.Errorf("读取证书响应: %w", err)
 	}
 
-	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
-		return nil
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return parseAPIError("部署证书失败", resp.StatusCode, respBody)
 	}
 
-	return parseAPIError("部署证书失败", resp.StatusCode, respBody)
+	var apiResp struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(respBody, &apiResp); err == nil && apiResp.Code != 0 {
+		if apiResp.Message != "" {
+			return fmt.Errorf("部署证书失败: %s", apiResp.Message)
+		}
+		return fmt.Errorf("部署证书失败: code=%d", apiResp.Code)
+	}
+
+	return nil
 }
 
 // parseAPIError 尝试解析 Hydun CDN 统一响应格式，失败时回退原始片段。
